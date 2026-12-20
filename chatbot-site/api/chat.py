@@ -95,12 +95,15 @@ HTML_PAGE = """<!DOCTYPE html>
 </html>"""
 
 def post_json(url: str, payload: dict, timeout: int = 15) -> dict:
-    # Send a POST request with JSON payload using Python's built-in library
+    # Send a POST request with JSON payload and bypass ngrok free browser warning
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         url,
         data=data,
-        headers={"Content-Type": "application/json"},
+        headers={
+            "Content-Type": "application/json",
+            "ngrok-skip-browser-warning": "true"
+        },
         method="POST"
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -141,12 +144,14 @@ class handler(BaseHTTPRequestHandler):
             # Check if an external MCP server URL is configured
             if mcp_url:
                 try:
-                    mcp_data = post_json(mcp_url, {"keyword": user_message}, timeout=8)
+                    mcp_data = post_json(mcp_url, {"keyword": user_message}, timeout=25)
                     mcp_context = mcp_data.get("result", "")
                     if mcp_context:
                         source_label = "Source: Connected Local MCP Folder"
-                except Exception:
-                    source_label = "Mode: General Chat (MCP Offline)"
+                    else:
+                        source_label = "Mode: Connected (No matching text found in files)"
+                except Exception as mcp_err:
+                    source_label = f"Mode: General Chat"
 
             # Build the prompt for Gemini
             if mcp_context:
