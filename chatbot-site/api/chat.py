@@ -40,7 +40,7 @@ HTML_PAGE = """<!DOCTYPE html>
       <div class="message bot-msg">Hello! I am your personal AI assistant. Ask me anything or query your local MCP files once connected!</div>
     </div>
     <div class="input-area">
-      <input type="text" id="userInput" placeholder="Type your message here..." onkeypress="if(event.key==='Enter') sendMessage()" />
+      <input type="text" id="userInput" placeholder="Type your message here..." onkeydown="if(event.key==='Enter') sendMessage()" />
       <button id="sendBtn" onclick="sendMessage()">Send</button>
     </div>
   </div>
@@ -51,7 +51,7 @@ HTML_PAGE = """<!DOCTYPE html>
 
     function appendMessage(text, sender, sourceInfo = "") {
       const msgDiv = document.createElement("div");
-      msgDiv.className = message ${sender === "user" ? "user-msg" : "bot-msg"};
+      msgDiv.className = `message ${sender === "user" ? "user-msg" : "bot-msg"}`;
       msgDiv.textContent = text;
       if (sourceInfo) {
         const tag = document.createElement("span");
@@ -94,6 +94,7 @@ HTML_PAGE = """<!DOCTYPE html>
 </body>
 </html>"""
 
+
 def post_json(url: str, payload: dict, timeout: int = 15) -> dict:
     # Send a POST request with JSON payload and bypass ngrok free browser warning
     data = json.dumps(payload).encode("utf-8")
@@ -102,12 +103,13 @@ def post_json(url: str, payload: dict, timeout: int = 15) -> dict:
         data=data,
         headers={
             "Content-Type": "application/json",
-            "ngrok-skip-browser-warning": "true"
+            "ngrok-skip-browser-warning": "true",
         },
-        method="POST"
+        method="POST",
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
 
 class handler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -134,7 +136,10 @@ class handler(BaseHTTPRequestHandler):
 
             api_key = os.environ.get("GEMINI_API_KEY", "").strip()
             if not api_key:
-                self._send_json(500, {"error": "GEMINI_API_KEY is missing in Vercel Environment Variables."})
+                self._send_json(
+                    500,
+                    {"error": "GEMINI_API_KEY is missing in Vercel Environment Variables."},
+                )
                 return
 
             mcp_url = os.environ.get("MCP_SERVER_URL", "").strip()
@@ -150,8 +155,8 @@ class handler(BaseHTTPRequestHandler):
                         source_label = "Source: Connected Local MCP Folder"
                     else:
                         source_label = "Mode: Connected (No matching text found in files)"
-                except Exception as mcp_err:
-                    source_label = f"Mode: General Chat"
+                except Exception:
+                    source_label = "Mode: General Chat"
 
             # Build the prompt for Gemini
             if mcp_context:
@@ -169,13 +174,20 @@ class handler(BaseHTTPRequestHandler):
 
             # Call the Gemini API
             gemini_url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent?key={api_key}"
-            gemini_data = post_json(gemini_url, {"contents": [{"parts": [{"text": prompt}]}]}, timeout=20)
+            gemini_data = post_json(
+                gemini_url,
+                {"contents": [{"parts": [{"text": prompt}]}]},
+                timeout=20,
+            )
             reply_text = gemini_data["candidates"][0]["content"]["parts"][0]["text"]
 
-            self._send_json(200, {
-                "reply": reply_text,
-                "source": source_label
-            })
+            self._send_json(
+                200,
+                {
+                    "reply": reply_text,
+                    "source": source_label,
+                },
+            )
 
         except urllib.error.HTTPError as http_err:
             err_body = http_err.read().decode("utf-8", errors="ignore")
