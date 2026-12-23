@@ -25,7 +25,7 @@ HTML_PAGE = """<!DOCTYPE html>
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Personal AI Assistant (GitHub MCP Connected)</title>
   <style>
-    * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; }
+- { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; }
     body { background: #0f172a; color: #f8fafc; display: flex; justify-content: center; align-items: center; height: 100vh; }
     .chat-container { width: 100%; max-width: 720px; height: 90vh; background: #1e293b; border-radius: 14px; display: flex; flex-direction: column; overflow: hidden; box-shadow: 0 10px 30px rgba(0,0,0,0.4); border: 1px solid #334155; }
     .chat-header { background: #0f2942; padding: 16px 20px; display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #334155; }
@@ -65,7 +65,7 @@ HTML_PAGE = """<!DOCTYPE html>
 
     function appendMessage(text, sender, sourceInfo = "") {
       const msgDiv = document.createElement("div");
-      msgDiv.className = message ${sender === "user" ? "user-msg" : "bot-msg"};
+      msgDiv.className = `message ${sender === "user" ? "user-msg" : "bot-msg"}`;
       msgDiv.textContent = text;
       if (sourceInfo) {
         const tag = document.createElement("span");
