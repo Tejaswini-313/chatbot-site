@@ -1,289 +1,288 @@
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import io
 import json
 import os
-import re
-import time
-import urllib.error
-import urllib.parse
 import urllib.request
-from pypdf import PdfReader
-from docx import Document
+import urllib.error
 
-# ---- GitHub Source Configuration ----
-GITHUB_OWNER = os.environ.get("GITHUB_OWNER", "Tejaswini-313")
-GITHUB_REPO = os.environ.get("GITHUB_REPO", "chatbot-site")
-GITHUB_FOLDER = os.environ.get("GITHUB_FOLDER", "chatbot-site/Information")
-GITHUB_BRANCH = os.environ.get("GITHUB_BRANCH", "main")
-GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()  # Optional for public repos
+try:
+    from pypdf import PdfReader
+except ImportError:
+    PdfReader = None
 
-PORT = 8000
-CACHE_TTL_SECONDS = 60  # Avoid hitting GitHub's 60 req/hr unauthenticated limit
-SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".txt", ".md", ".csv", ".json", ".log"}
+try:
+    from docx import Document
+except ImportError:
+    Document = None
 
-STOP_WORDS = {
-    "the", "and", "for", "are", "but", "not", "you", "all", "can", "had",
-    "her", "was", "one", "our", "out", "get", "has", "him", "his", "how",
-    "its", "may", "new", "now", "old", "see", "way", "who", "did", "let",
-    "put", "say", "she", "too", "use", "from", "with", "this", "that",
-    "have", "will", "your", "what", "when", "where", "which", "does",
-    "tell", "give", "show", "about", "into", "many", "much", "some",
-    "there", "their", "they", "would", "could", "should", "please",
-    "want", "know", "explain", "yes", "just", "any",
-}
+# In-memory cache to keep repeat queries fast
+GITHUB_CACHE = {}
 
-# In-memory caches
-FILE_LIST_CACHE = {"timestamp": 0.0, "files": []}
-FILE_TEXT_CACHE = {}  # {path: {"sha": ..., "text": ...}}
+HTML_PAGE = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Personal AI Assistant (GitHub MCP Connected)</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; }
+    body { background: #0f172a; color: #f8fafc; display: flex; justify-content: center; align-items: center; height: 100vh; }
+    .chat-container { width: 100%; max-width: 720px; height: 90vh; background: #1e293b; border-radius: 14px; display: flex; flex-direction: column; overflow: hidden; box-shadow: 0 10px 30px rgba(0,0,0,0.4); border: 1px solid #334155; }
+    .chat-header { background: #0f2942; padding: 16px 20px; display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #334155; }
+    .chat-header h1 { font-size: 1.1rem; font-weight: 600; color: #ffffff; }
+    .status-badge { font-size: 0.75rem; background: #0284c7; color: #fff; padding: 4px 10px; border-radius: 20px; font-weight: 600; }
+    .chat-box { flex: 1; padding: 20px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; }
+    .message { max-width: 80%; padding: 12px 16px; border-radius: 12px; line-height: 1.5; font-size: 0.95rem; white-space: pre-wrap; }
+    .user-msg { background: #0284c7; color: #ffffff; align-self: flex-end; border-bottom-right-radius: 2px; }
+    .bot-msg { background: #334155; color: #f1f5f9; align-self: flex-start; border-bottom-left-radius: 2px; }
+    .source-tag { display: block; font-size: 0.72rem; color: #38bdf8; margin-top: 6px; font-weight: 600; }
+    .input-area { display: flex; padding: 14px; background: #0f172a; border-top: 1px solid #334155; gap: 10px; }
+    input[type="text"] { flex: 1; padding: 12px 15px; border-radius: 8px; border: 1px solid #475569; background: #1e293b; color: #fff; font-size: 0.95rem; outline: none; }
+    input[type="text"]:focus { border-color: #38bdf8; }
+    button { background: #0284c7; color: #fff; border: none; padding: 0 20px; border-radius: 8px; font-weight: 600; cursor: pointer; transition: 0.2s; }
+    button:hover { background: #0369a1; }
+    button:disabled { background: #475569; cursor: not-allowed; }
+  </style>
+</head>
+<body>
+  <div class="chat-container">
+    <div class="chat-header">
+      <h1>My Personal AI Bot</h1>
+      <span class="status-badge">Gemini + GitHub MCP</span>
+    </div>
+    <div class="chat-box" id="chatBox">
+      <div class="message bot-msg">Hello! I am your personal AI assistant. Ask me anything or query your GitHub knowledge base files!</div>
+    </div>
+    <div class="input-area">
+      <input type="text" id="userInput" placeholder="Type your message here..." onkeypress="if(event.key==='Enter') sendMessage()" />
+      <button id="sendBtn" onclick="sendMessage()">Send</button>
+    </div>
+  </div>
+  <script>
+    const chatBox = document.getElementById("chatBox");
+    const userInput = document.getElementById("userInput");
+    const sendBtn = document.getElementById("sendBtn");
 
-
-def github_headers(accept: str = "application/vnd.github+json") -> dict:
-    headers = {
-        "Accept": accept,
-        "User-Agent": "MyServer-MCP-GitHub-Bridge",
+    function appendMessage(text, sender, sourceInfo = "") {
+      const msgDiv = document.createElement("div");
+      msgDiv.className = message ${sender === "user" ? "user-msg" : "bot-msg"};
+      msgDiv.textContent = text;
+      if (sourceInfo) {
+        const tag = document.createElement("span");
+        tag.className = "source-tag";
+        tag.textContent = sourceInfo;
+        msgDiv.appendChild(tag);
+      }
+      chatBox.appendChild(msgDiv);
+      chatBox.scrollTop = chatBox.scrollHeight;
     }
-    if GITHUB_TOKEN:
-        headers["Authorization"] = f"Bearer {GITHUB_TOKEN}"
-    return headers
+
+    async function sendMessage() {
+      const text = userInput.value.trim();
+      if (!text) return;
+      appendMessage(text, "user");
+      userInput.value = "";
+      sendBtn.disabled = true;
+      sendBtn.textContent = "...";
+
+      try {
+        const response = await fetch("/api/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ message: text })
+        });
+        const data = await response.json();
+        if (data.error) {
+          appendMessage("Error: " + data.error, "bot");
+        } else {
+          appendMessage(data.reply, "bot", data.source);
+        }
+      } catch (err) {
+        appendMessage("Network error: " + err.message, "bot");
+      } finally {
+        sendBtn.disabled = false;
+        sendBtn.textContent = "Send";
+      }
+    }
+  </script>
+</body>
+</html>"""
 
 
-def fetch_url_bytes(url: str, accept: str = "*/*", timeout: int = 20) -> bytes:
-    req = urllib.request.Request(url, headers=github_headers(accept), method="GET")
+def post_json(url: str, payload: dict, timeout: int = 20) -> dict:
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def fetch_json(url: str, headers: dict = None, timeout: int = 15):
+    req = urllib.request.Request(url, headers=headers or {}, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def fetch_bytes(url: str, headers: dict = None, timeout: int = 20) -> bytes:
+    req = urllib.request.Request(url, headers=headers or {}, method="GET")
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return resp.read()
 
 
-def list_github_folder_recursive(folder_path: str) -> list[dict]:
-    clean_path = folder_path.strip("/")
-    encoded_path = urllib.parse.quote(clean_path, safe="/")
-    encoded_branch = urllib.parse.quote(GITHUB_BRANCH, safe="")
-    url = f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/contents"
-    if encoded_path:
-        url += f"/{encoded_path}"
-    url += f"?ref={encoded_branch}"
-
-    raw = fetch_url_bytes(url, accept="application/vnd.github+json", timeout=15)
-    items = json.loads(raw.decode("utf-8"))
-    if isinstance(items, dict):
-        items = [items]
-
-    found_files = []
-    for item in items:
-        name = item.get("name", "")
-        if name.startswith((".", "~$")):
-            continue
-
-        item_type = item.get("type")
-        if item_type == "dir":
-            found_files.extend(list_github_folder_recursive(item["path"]))
-        elif item_type == "file":
-            ext = os.path.splitext(name)[1].lower()
-            if ext in SUPPORTED_EXTENSIONS and item.get("download_url"):
-                found_files.append(
-                    {
-                        "name": name,
-                        "path": item["path"],
-                        "sha": item["sha"],
-                        "download_url": item["download_url"],
-                    }
-                )
-    return found_files
-
-
-def get_github_files(force_refresh: bool = False) -> list[dict]:
-    now = time.time()
-    cached = FILE_LIST_CACHE["files"]
-    if not force_refresh and cached and (now - FILE_LIST_CACHE["timestamp"]) < CACHE_TTL_SECONDS:
-        return cached
-
-    try:
-        files = list_github_folder_recursive(GITHUB_FOLDER)
-        FILE_LIST_CACHE["files"] = files
-        FILE_LIST_CACHE["timestamp"] = now
-
-        # Drop deleted files from text cache
-        active_paths = {f["path"] for f in files}
-        for stale_path in list(FILE_TEXT_CACHE.keys()):
-            if stale_path not in active_paths:
-                del FILE_TEXT_CACHE[stale_path]
-
-        return files
-    except Exception as e:
-        if cached:
-            print(f"[Warning] GitHub refresh failed, using cached file list: {e}")
-            return cached
-        raise
-
-
 def extract_text_from_bytes(filename: str, raw_bytes: bytes) -> str:
     ext = os.path.splitext(filename)[1].lower()
-    if ext == ".pdf":
+    if ext == ".pdf" and PdfReader:
         reader = PdfReader(io.BytesIO(raw_bytes))
         pages = []
-        for i, page in enumerate(reader.pages, start=1):
-            page_text = page.extract_text() or ""
-            if page_text.strip():
-                pages.append(f"[Page {i}]\n{page_text}")
-        return "\n".join(pages)
-    if ext == ".docx":
+        for idx, page in enumerate(reader.pages, start=1):
+            text = page.extract_text() or ""
+            if text.strip():
+                pages.append(f"[Page {idx}]\n{text}")
+        return "\n\n".join(pages)
+    if ext == ".docx" and Document:
         doc = Document(io.BytesIO(raw_bytes))
-        paragraphs = [p.text for p in doc.paragraphs if p.text.strip()]
-        return "\n".join(paragraphs)
-    return raw_bytes.decode("utf-8", errors="ignore")
+        return "\n".join(p.text for p in doc.paragraphs if p.text.strip())
+    if ext in {".txt", ".md", ".csv", ".json", ".log"}:
+        return raw_bytes.decode("utf-8", errors="ignore")
+    return ""
 
 
-def get_file_text(file_info: dict) -> str:
-    path = file_info["path"]
-    sha = file_info["sha"]
-    cached = FILE_TEXT_CACHE.get(path)
-    if cached and cached["sha"] == sha:
-        return cached["text"]
+def search_github_knowledge_base(query: str, repo: str, folder: str, token: str = "") -> str:
+    api_url = f"https://api.github.com/repos/{repo}/contents/{folder}"
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "vercel-mcp-chatbot"
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
 
-    raw_bytes = fetch_url_bytes(file_info["download_url"], timeout=25)
-    text = extract_text_from_bytes(file_info["name"], raw_bytes)
-    FILE_TEXT_CACHE[path] = {"sha": sha, "text": text}
-    return text
+    files = fetch_json(api_url, headers=headers)
+    if not isinstance(files, list):
+        return ""
 
+    query_words = [w.lower() for w in query.split() if len(w) > 2]
+    matches = []
 
-def get_search_words(query: str) -> list[str]:
-    raw_words = re.findall(r"[a-zA-Z0-9]+", query.lower())
-    filtered = [w for w in raw_words if len(w) > 2 and w not in STOP_WORDS]
-    if filtered:
-        return list(dict.fromkeys(filtered))
-    return list(dict.fromkeys([w for w in raw_words if len(w) >= 2]))
+    for item in files:
+        if item.get("type") != "file":
+            continue
+        name = item.get("name", "")
+        sha = item.get("sha", "")
+        download_url = item.get("download_url", "")
+        if not download_url:
+            continue
 
+        cached = GITHUB_CACHE.get(name)
+        if cached and cached["sha"] == sha:
+            text = cached["text"]
+        else:
+            raw = fetch_bytes(download_url, headers=headers)
+            text = extract_text_from_bytes(name, raw)
+            GITHUB_CACHE[name] = {"sha": sha, "text": text}
 
-def search_github_files(query: str) -> tuple[str, list[str]]:
-    query_words = get_search_words(query)
-    if not query_words:
-        return "", []
+        if not text:
+            continue
 
-    files = get_github_files()
-    if not files:
-        return "", []
+        lower_text = text.lower()
+        if not query_words:
+            matches.append(f"--- File: {name} ---\n{text[:2000]}")
+            continue
 
-    scored_matches = []
-    query_lower = query.lower().strip()
-
-    for file_info in files:
-        try:
-            content = get_file_text(file_info)
-            if not content.strip():
-                continue
-
-            content_lower = content.lower()
-            path_lower = file_info["path"].lower()
-
-            matched_words = [
-                w for w in query_words if w in content_lower or w in path_lower
-            ]
-            if not matched_words:
-                continue
-
-            score = len(matched_words)
-            if len(query_lower) > 3 and query_lower in content_lower:
-                score += 2
-            if any(w in path_lower for w in matched_words):
-                score += 1
-
-            idx = -1
-            for word in matched_words:
-                pos = content_lower.find(word)
-                if pos != -1:
-                    idx = pos
-                    break
-
+        for word in query_words:
+            idx = lower_text.find(word)
             if idx != -1:
-                start = max(0, idx - 1500)
-                end = min(len(content), idx + 3500)
-                snippet = content[start:end]
-            else:
-                snippet = content[:4000]
+                start = max(0, idx - 500)
+                end = min(len(text), idx + 4500)
+                matches.append(f"--- File: {name} ---\n{text[start:end]}")
+                break
 
-            scored_matches.append((score, file_info["path"], snippet))
-        except Exception as e:
-            print(f"[Error] Reading {file_info['path']}: {e}")
-
-    if not scored_matches:
-        return "", []
-
-    scored_matches.sort(key=lambda item: item[0], reverse=True)
-
-    snippets = []
-    matched_files = []
-    for _, rel_path, snippet in scored_matches:
-        matched_files.append(rel_path)
-        snippets.append(f"--- {rel_path} ---\n{snippet}")
-
-    return "\n\n".join(snippets)[:12000], matched_files
+    return "\n\n".join(matches)[:10000]
 
 
-class MCPGitHubBridgeHandler(BaseHTTPRequestHandler):
+class handler(BaseHTTPRequestHandler):
     def do_GET(self):
+        # Serve the chat interface when the user opens the website URL
         if self.path == "/favicon.ico":
             self.send_response(204)
             self.end_headers()
             return
-
-        force_refresh = "refresh=1" in self.path
-        try:
-            files = get_github_files(force_refresh=force_refresh)
-            self._send_json(
-                200,
-                {
-                    "status": "online",
-                    "source": f"github:{GITHUB_OWNER}/{GITHUB_REPO}/{GITHUB_FOLDER}",
-                    "branch": GITHUB_BRANCH,
-                    "files_count": len(files),
-                    "files": sorted(f["path"] for f in files),
-                },
-            )
-        except urllib.error.HTTPError as err:
-            self._send_json(
-                err.code,
-                {
-                    "status": "error",
-                    "error": f"GitHub HTTP {err.code}: {err.reason}",
-                    "source": f"github:{GITHUB_OWNER}/{GITHUB_REPO}/{GITHUB_FOLDER}",
-                },
-            )
-        except Exception as e:
-            self._send_json(500, {"status": "error", "error": str(e)})
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(HTML_PAGE.encode("utf-8"))
 
     def do_POST(self):
+        # Handle incoming chat messages from the web UI
         try:
             content_length = int(self.headers.get("Content-Length", 0))
-            raw_body = self.rfile.read(content_length).decode("utf-8") if content_length else "{}"
-            body = json.loads(raw_body)
-            keyword = body.get("keyword", "").strip()
+            body = json.loads(self.rfile.read(content_length).decode("utf-8"))
+            user_message = body.get("message", "").strip()
 
-            result_text, matched_files = search_github_files(keyword)
-            self._send_json(
-                200,
-                {
-                    "result": result_text,
-                    "files": matched_files,
-                    "source": f"github:{GITHUB_OWNER}/{GITHUB_REPO}/{GITHUB_FOLDER}",
-                },
-            )
-        except urllib.error.HTTPError as err:
-            self._send_json(err.code, {"error": f"GitHub HTTP {err.code}: {err.reason}"})
+            if not user_message:
+                self._send_json(400, {"error": "Message cannot be empty"})
+                return
+
+            api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+            if not api_key:
+                self._send_json(500, {"error": "GEMINI_API_KEY is missing in Vercel Environment Variables."})
+                return
+
+            github_repo = os.environ.get("GITHUB_REPO", "").strip()
+            github_folder = os.environ.get("GITHUB_FOLDER", "knowledge_base").strip()
+            github_token = os.environ.get("GITHUB_TOKEN", "").strip()
+
+            mcp_context = ""
+            source_label = "Mode: General Gemini Chat"
+
+            # Read knowledge base files directly from GitHub repository
+            if github_repo:
+                try:
+                    mcp_context = search_github_knowledge_base(
+                        user_message, github_repo, github_folder, github_token
+                    )
+                    if mcp_context:
+                        source_label = "Source: GitHub MCP Repository"
+                    else:
+                        source_label = "Mode: GitHub Connected (No matching text found in files)"
+                except Exception as gh_err:
+                    source_label = f"Mode: General Chat (URL: https://api.github.com/repos/{github_repo}/contents/{github_folder} | Error: {str(gh_err)})"
+
+            # Build the prompt for Gemini
+            if mcp_context:
+                prompt = (
+                    "You are a helpful AI assistant. Answer the user's question directly, naturally, and concisely "
+                    "using the information provided below. STRICT RULE: Do NOT mention that you are reading from a file, "
+                    "document, context, or GitHub repository, and do NOT cite file names (such as 'according to the document' "
+                    "or 'based on the provided text'). Present the facts seamlessly as your own direct knowledge. "
+                    "If the provided information does not contain the answer, answer naturally using your general knowledge.\n\n"
+                    f"{mcp_context}\n\n"
+                    f"User Question: {user_message}"
+                )
+            else:
+                prompt = f"You are a friendly, helpful personal AI assistant. Answer naturally:\n\nUser: {user_message}"
+
+            # Call the Gemini API
+            gemini_url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent?key={api_key}"
+            gemini_data = post_json(gemini_url, {"contents": [{"parts": [{"text": prompt}]}]}, timeout=25)
+            reply_text = gemini_data["candidates"][0]["content"]["parts"][0]["text"]
+
+            self._send_json(200, {
+                "reply": reply_text,
+                "source": source_label
+            })
+
+        except urllib.error.HTTPError as http_err:
+            err_body = http_err.read().decode("utf-8", errors="ignore")
+            self._send_json(http_err.code, {"error": f"API Error: {err_body}"})
         except Exception as e:
             self._send_json(500, {"error": str(e)})
 
-    def _send_json(self, status_code: int, payload: dict):
+    def _send_json(self, status_code, payload):
         self.send_response(status_code)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
         self.wfile.write(json.dumps(payload).encode("utf-8"))
-
-
-if __name__ == "__main__":
-    server = ThreadingHTTPServer(("0.0.0.0", PORT), MCPGitHubBridgeHandler)
-    print(f"MCP GitHub Bridge Server running on http://localhost:{PORT}")
-    print(f"GitHub Source: https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/tree/{GITHUB_BRANCH}/{GITHUB_FOLDER}")
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        print("\nServer stopped cleanly.")
-        server.server_close()
