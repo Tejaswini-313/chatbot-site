@@ -2,20 +2,37 @@ from http.server import BaseHTTPRequestHandler
 import io
 import json
 import os
-import urllib.request
+import re
 import urllib.error
+import urllib.parse
+import urllib.request
+
+PYPDF_ERROR = None
+DOCX_ERROR = None
 
 try:
     from pypdf import PdfReader
-except ImportError:
+except Exception as e:
     PdfReader = None
+    PYPDF_ERROR = str(e)
 
 try:
     from docx import Document
-except ImportError:
+except Exception as e:
     Document = None
+    DOCX_ERROR = str(e)
 
-# In-memory cache to keep repeat queries fast
+SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".txt", ".md", ".csv", ".json", ".log"}
+
+STOP_WORDS = {
+    "the", "and", "for", "are", "but", "not", "you", "all", "can", "was",
+    "how", "what", "when", "where", "which", "who", "why", "does", "did",
+    "from", "with", "this", "that", "have", "will", "your", "about",
+    "into", "tell", "give", "show", "explain", "please", "some", "many",
+    "its", "their", "there", "they", "would", "could", "should", "just",
+}
+
+# In-memory cache to keep repeat queries fast on warm instances
 GITHUB_CACHE = {}
 
 HTML_PAGE = """<!DOCTYPE html>
@@ -25,7 +42,7 @@ HTML_PAGE = """<!DOCTYPE html>
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Personal AI Assistant (GitHub MCP Connected)</title>
   <style>
-- { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; }
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; }
     body { background: #0f172a; color: #f8fafc; display: flex; justify-content: center; align-items: center; height: 100vh; }
     .chat-container { width: 100%; max-width: 720px; height: 90vh; background: #1e293b; border-radius: 14px; display: flex; flex-direction: column; overflow: hidden; box-shadow: 0 10px 30px rgba(0,0,0,0.4); border: 1px solid #334155; }
     .chat-header { background: #0f2942; padding: 16px 20px; display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #334155; }
@@ -109,7 +126,17 @@ HTML_PAGE = """<!DOCTYPE html>
 </html>"""
 
 
-def post_json(url: str, payload: dict, timeout: int = 20) -> dict:
+def normalize_repo(repo_value: str) -> str:
+    cleaned = repo_value.strip()
+    for prefix in ("https://github.com/", "http://github.com/"):
+        if cleaned.lower().startswith(prefix):
+            cleaned = cleaned[len(prefix):]
+    if cleaned.endswith(".git"):
+        cleaned = cleaned[:-4]
+    return cleaned.strip("/")
+
+
+def post_json(url: str, payload: dict, timeout: int = 25) -> dict:
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         url,
@@ -127,80 +154,178 @@ def fetch_json(url: str, headers: dict = None, timeout: int = 15):
         return json.loads(resp.read().decode("utf-8"))
 
 
-def fetch_bytes(url: str, headers: dict = None, timeout: int = 20) -> bytes:
+def fetch_bytes(url: str, headers: dict = None, timeout: int = 25) -> bytes:
     req = urllib.request.Request(url, headers=headers or {}, method="GET")
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return resp.read()
 
 
+def list_github_files(repo: str, folder: str, api_headers: dict) -> list:
+    clean_folder = folder.strip("/")
+    encoded_folder = urllib.parse.quote(clean_folder, safe="/")
+    api_url = f"https://api.github.com/repos/{repo}/contents"
+    if encoded_folder:
+        api_url += f"/{encoded_folder}"
+
+    items = fetch_json(api_url, headers=api_headers)
+    if isinstance(items, dict):
+        items = [items]
+    if not isinstance(items, list):
+        return []
+
+    found = []
+    for item in items:
+        name = item.get("name", "")
+        if name.startswith((".", "~$")):
+            continue
+        item_type = item.get("type")
+        if item_type == "dir":
+            found.extend(list_github_files(repo, item.get("path", ""), api_headers))
+        elif item_type == "file":
+            found.append(item)
+    return found
+
+
 def extract_text_from_bytes(filename: str, raw_bytes: bytes) -> str:
     ext = os.path.splitext(filename)[1].lower()
-    if ext == ".pdf" and PdfReader:
+
+    if ext == ".pdf":
+        if PdfReader is None:
+            raise RuntimeError(f"pypdf missing ({PYPDF_ERROR or 'check requirements.txt'})")
         reader = PdfReader(io.BytesIO(raw_bytes))
+        if reader.is_encrypted:
+            try:
+                reader.decrypt("")
+            except Exception:
+                raise RuntimeError("PDF is password-protected")
         pages = []
         for idx, page in enumerate(reader.pages, start=1):
             text = page.extract_text() or ""
             if text.strip():
                 pages.append(f"[Page {idx}]\n{text}")
         return "\n\n".join(pages)
-    if ext == ".docx" and Document:
+
+    if ext == ".docx":
+        if Document is None:
+            raise RuntimeError(f"python-docx missing ({DOCX_ERROR or 'check requirements.txt'})")
         doc = Document(io.BytesIO(raw_bytes))
-        return "\n".join(p.text for p in doc.paragraphs if p.text.strip())
+        parts = [p.text for p in doc.paragraphs if p.text.strip()]
+        for table in doc.tables:
+            for row in table.rows:
+                row_text = " | ".join(cell.text.strip() for cell in row.cells if cell.text.strip())
+                if row_text:
+                    parts.append(row_text)
+        return "\n".join(parts)
+
     if ext in {".txt", ".md", ".csv", ".json", ".log"}:
         return raw_bytes.decode("utf-8", errors="ignore")
+
     return ""
 
 
-def search_github_knowledge_base(query: str, repo: str, folder: str, token: str = "") -> str:
-    api_url = f"https://api.github.com/repos/{repo}/contents/{folder}"
-    headers = {
+def get_search_words(query: str) -> list:
+    raw_words = re.findall(r"[a-zA-Z0-9]+", query.lower())
+    filtered = [w for w in raw_words if len(w) > 2 and w not in STOP_WORDS]
+    if filtered:
+        return list(dict.fromkeys(filtered))
+    return list(dict.fromkeys(w for w in raw_words if len(w) >= 2))
+
+
+def search_github_knowledge_base(query: str, repo: str, folder: str, token: str = "") -> tuple[str, str]:
+    api_headers = {
         "Accept": "application/vnd.github+json",
-        "User-Agent": "vercel-mcp-chatbot"
+        "User-Agent": "vercel-mcp-chatbot",
+    }
+    raw_headers = {
+        "User-Agent": "vercel-mcp-chatbot",
     }
     if token:
-        headers["Authorization"] = f"Bearer {token}"
+        api_headers["Authorization"] = f"Bearer {token}"
+        raw_headers["Authorization"] = f"Bearer {token}"
 
-    files = fetch_json(api_url, headers=headers)
-    if not isinstance(files, list):
-        return ""
+    files = list_github_files(repo, folder, api_headers)
+    if not files:
+        return "", f"No files found in '{folder}'"
 
-    query_words = [w.lower() for w in query.split() if len(w) > 2]
-    matches = []
+    query_words = get_search_words(query)
+    query_lower = query.lower().strip()
+
+    scored_matches = []
+    readable_count = 0
+    issues = []
 
     for item in files:
-        if item.get("type") != "file":
-            continue
         name = item.get("name", "")
+        path = item.get("path", name)
         sha = item.get("sha", "")
         download_url = item.get("download_url", "")
-        if not download_url:
+        ext = os.path.splitext(name)[1].lower()
+
+        if not download_url or ext not in SUPPORTED_EXTENSIONS:
             continue
 
-        cached = GITHUB_CACHE.get(name)
+        cached = GITHUB_CACHE.get(path)
         if cached and cached["sha"] == sha:
             text = cached["text"]
         else:
-            raw = fetch_bytes(download_url, headers=headers)
-            text = extract_text_from_bytes(name, raw)
-            GITHUB_CACHE[name] = {"sha": sha, "text": text}
+            try:
+                raw_bytes = fetch_bytes(download_url, headers=raw_headers)
+                text = extract_text_from_bytes(name, raw_bytes)
+                GITHUB_CACHE[path] = {"sha": sha, "text": text}
+            except Exception as file_err:
+                issues.append(f"{name}: {file_err}")
+                continue
 
-        if not text:
+        if not text.strip():
+            if ext == ".pdf":
+                issues.append(f"{name}: no selectable text (likely scanned image)")
             continue
 
+        readable_count += 1
         lower_text = text.lower()
+        lower_path = path.lower()
+
         if not query_words:
-            matches.append(f"--- File: {name} ---\n{text[:2000]}")
+            scored_matches.append((1, name, f"--- File: {path} ---\n{text[:2000]}"))
             continue
 
-        for word in query_words:
-            idx = lower_text.find(word)
-            if idx != -1:
-                start = max(0, idx - 500)
-                end = min(len(text), idx + 4500)
-                matches.append(f"--- File: {name} ---\n{text[start:end]}")
+        matched_words = [w for w in query_words if w in lower_text or w in lower_path]
+        if not matched_words:
+            continue
+
+        score = len(matched_words)
+        if len(query_lower) > 3 and query_lower in lower_text:
+            score += 2
+        if any(w in lower_path for w in matched_words):
+            score += 1
+
+        idx = -1
+        for word in matched_words:
+            pos = lower_text.find(word)
+            if pos != -1:
+                idx = pos
                 break
 
-    return "\n\n".join(matches)[:10000]
+        if idx != -1:
+            start = max(0, idx - 800)
+            end = min(len(text), idx + 4200)
+            snippet = f"--- File: {path} ---\n{text[start:end]}"
+        else:
+            snippet = f"--- File: {path} ---\n{text[:4500]}"
+
+        scored_matches.append((score, name, snippet))
+
+    if scored_matches:
+        scored_matches.sort(key=lambda item: item[0], reverse=True)
+        matched_files = [item[1] for item in scored_matches]
+        combined = "\n\n".join(item[2] for item in scored_matches)[:12000]
+        return combined, f"Source: GitHub MCP Repository ({', '.join(matched_files)})"
+
+    if issues:
+        unique_issues = "; ".join(dict.fromkeys(issues))
+        return "", f"Checked '{folder}' ({readable_count} readable) | Issue: {unique_issues}"
+
+    return "", f"Searched {readable_count} file(s) in '{folder}' for {query_words}: no match"
 
 
 class handler(BaseHTTPRequestHandler):
@@ -228,11 +353,14 @@ class handler(BaseHTTPRequestHandler):
 
             api_key = os.environ.get("GEMINI_API_KEY", "").strip()
             if not api_key:
-                self._send_json(500, {"error": "GEMINI_API_KEY is missing in Vercel Environment Variables."})
+                self._send_json(
+                    500,
+                    {"error": "GEMINI_API_KEY is missing in Vercel Environment Variables."},
+                )
                 return
 
-            github_repo = os.environ.get("GITHUB_REPO", "").strip()
-            github_folder = os.environ.get("GITHUB_FOLDER", "knowledge_base").strip()
+            github_repo = normalize_repo(os.environ.get("GITHUB_REPO", ""))
+            github_folder = os.environ.get("GITHUB_FOLDER", "Information").strip()
             github_token = os.environ.get("GITHUB_TOKEN", "").strip()
 
             mcp_context = ""
@@ -241,15 +369,17 @@ class handler(BaseHTTPRequestHandler):
             # Read knowledge base files directly from GitHub repository
             if github_repo:
                 try:
-                    mcp_context = search_github_knowledge_base(
+                    mcp_context, status_label = search_github_knowledge_base(
                         user_message, github_repo, github_folder, github_token
                     )
                     if mcp_context:
-                        source_label = "Source: GitHub MCP Repository"
+                        source_label = status_label
                     else:
-                        source_label = "Mode: GitHub Connected (No matching text found in files)"
+                        source_label = f"Mode: GitHub Connected ({status_label})"
                 except Exception as gh_err:
-                    source_label = f"Mode: General Chat (URL: https://api.github.com/repos/{github_repo}/contents/{github_folder} | Error: {str(gh_err)})"
+                    source_label = (
+                        f"Mode: General Chat (Repo: {github_repo}/{github_folder} | Error: {gh_err})"
+                    )
 
             # Build the prompt for Gemini
             if mcp_context:
@@ -267,13 +397,14 @@ class handler(BaseHTTPRequestHandler):
 
             # Call the Gemini API
             gemini_url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent?key={api_key}"
-            gemini_data = post_json(gemini_url, {"contents": [{"parts": [{"text": prompt}]}]}, timeout=25)
+            gemini_data = post_json(
+                gemini_url,
+                {"contents": [{"parts": [{"text": prompt}]}]},
+                timeout=25,
+            )
             reply_text = gemini_data["candidates"][0]["content"]["parts"][0]["text"]
 
-            self._send_json(200, {
-                "reply": reply_text,
-                "source": source_label
-            })
+            self._send_json(200, {"reply": reply_text, "source": source_label})
 
         except urllib.error.HTTPError as http_err:
             err_body = http_err.read().decode("utf-8", errors="ignore")
