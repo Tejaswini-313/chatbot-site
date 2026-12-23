@@ -1,5 +1,5 @@
 [project]
-name = "mcp-web-bot"
+name = "chatbot-site"
 version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
